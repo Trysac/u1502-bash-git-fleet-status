@@ -1,0 +1,3 @@
+# shellcheck configuration shared by the gates and the editor.
+shell=bash
+external-sources=true

@@ -1,0 +1,7 @@
+# bash-git-fleet-status
+
+> Read-only Bash report of dirty, unpushed, upstream-less and stashed git repos across a folder, as a table or JSON
+
+- Entry script: bin/bash-git-fleet-status
+- Gates: make ci (shellcheck, bats-core)
+- Agent rules: AGENTS.md

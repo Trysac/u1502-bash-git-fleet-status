@@ -1,0 +1,2 @@
+# OSV-Scanner configuration read by scripts/check.sh. Findings are fixed, not ignored here: an [[IgnoredVulns]]
+# entry needs a reason and an expiry date, and is reviewed in the same change.

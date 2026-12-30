@@ -1,0 +1,1 @@
+{"lang": "bash", "package": "bash-git-fleet-status", "commands": {"check": [["bash", "scripts/check.sh"]]}}

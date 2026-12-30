@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Read-only Bash report of dirty, unpushed, upstream-less and stashed git repos across a folder, as a table or JSON
+set -euo pipefail
+
+usage() {
+  echo "usage: bash-git-fleet-status [--help]" >&2
+}
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

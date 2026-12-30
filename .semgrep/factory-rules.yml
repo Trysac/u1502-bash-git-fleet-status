@@ -1,0 +1,33 @@
+# Semgrep CE rules owned by the factory (MIT, like this repository). The semgrep gate in scripts/check.sh runs
+# only this file; Semgrep-maintained registry rules are never used (their license forbids distribution and
+# service use). Every rule is ERROR: a match fails the gate. Factory-owned file: agents must not edit it.
+rules:
+  - id: fabrica.bash.eval-dynamic
+    languages: [generic]
+    severity: ERROR
+    message: eval of a dynamic string runs arbitrary code. Store the command in an array and run it without eval.
+    pattern-regex: '(^|[;&|(\s])eval\s+.*\$'
+  - id: fabrica.bash.curl-insecure
+    languages: [generic]
+    severity: ERROR
+    message: curl with -k or --insecure skips TLS certificate verification, so any server can impersonate the real one.
+    pattern-regex: 'curl[^\n]*\s(-k|--insecure)\b'
+  - id: fabrica.bash.pipe-to-shell
+    languages: [generic]
+    severity: ERROR
+    message: curl | sh (or wget | bash) runs code that nobody reviewed. Download the file, verify its SHA-256, then run it.
+    pattern-regex: '(curl|wget)[^\n]*\|\s*(sudo\s+)?(sh|bash)\b'
+  - id: fabrica.bash.unquoted-rm-rf
+    languages: [generic]
+    severity: ERROR
+    message: rm -rf on an unquoted variable deletes unexpected paths when the variable is empty or contains spaces. Quote it and check it first.
+    pattern-regex: 'rm\s+-rf\s+\$[^"]'
+  - id: fabrica.bash.hardcoded-secret
+    languages: [generic]
+    severity: ERROR
+    message: A credential (private key, AKIA access key, GitHub or Slack token) is hard-coded in the script. Read it from the environment.
+    pattern-either:
+      - pattern-regex: '-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----'
+      - pattern-regex: '\b(AKIA|ASIA)[0-9A-Z]{16}\b'
+      - pattern-regex: '\bgh[pousr]_[A-Za-z0-9]{36}\b'
+      - pattern-regex: '\bxox[baprs]-[A-Za-z0-9-]{10,}\b'
