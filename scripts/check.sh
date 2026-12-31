@@ -47,8 +47,9 @@ echo "$gate: ok"
 gate="semgrep"
 echo "== security: semgrep (factory rules only)"
 if command -v semgrep > /dev/null; then
+  # The rules read any text file, so their own patterns match them: the rules folder is not a target.
   semgrep scan --config .semgrep/factory-rules.yml --error --severity ERROR --metrics off \
-    --disable-version-check --disable-nosem --quiet .
+    --disable-version-check --disable-nosem --quiet --exclude .semgrep .
   echo "$gate: ok"
 else
   missing_scanner semgrep
