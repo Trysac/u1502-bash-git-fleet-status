@@ -329,7 +329,7 @@ make_filter() {
 }
 
 @test "quotes, backslashes and control characters in a path stay valid" {
-  if [[ "$OSTYPE" == msys* ]]; then skip "Windows does not allow these characters in a name"; fi
+  if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then skip "Windows does not allow these characters in a name"; fi
   name=$'tab\there\nline\e[31m "q" \\ \xff'
   make_repo "$ROOT/$name"
   run bash "$BIN" --json "$ROOT"
@@ -342,7 +342,7 @@ make_filter() {
 }
 
 @test "only the invalid bytes of a path are replaced" {
-  if [[ "$OSTYPE" == msys* ]]; then skip "Windows does not allow these bytes in a name"; fi
+  if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then skip "Windows does not allow these bytes in a name"; fi
   make_repo "$ROOT/"$'caf\xc3\xa9 \xff \xe2\x82 \xed\xa0\x80 \xf0\x9f\x98\x80'
   run bash "$BIN" --json "$ROOT"
   [ "$status" -eq 0 ]
