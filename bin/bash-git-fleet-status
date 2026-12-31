@@ -1,16 +1,317 @@
 #!/usr/bin/env bash
-# Read-only Bash report of dirty, unpushed, upstream-less and stashed git repos across a folder, as a table or JSON
+# Read-only report on every git repository below a folder. See README.md.
 set -euo pipefail
 
+readonly PROGRAM="bash-git-fleet-status"
+# git keeps index.lock only while it works; an older one was probably left by a crash.
+readonly STALE_LOCK_MINUTES=10
+
+# One table row; the path comes last because its length varies.
+table_row() {
+  printf '%-5s  %-11s  %-9s  %-10s  %s\n' "$@"
+}
+
 usage() {
-  echo "usage: bash-git-fleet-status [--help]" >&2
+  cat << EOF
+Usage: $PROGRAM [--json] [--depth N] FOLDER
+
+Reports every git repository below FOLDER: uncommitted changes, unpushed
+commits, missing upstream, stash entries and a stale index.lock.
+It never fetches, checks out or writes.
+
+Options:
+  --json      print a JSON array instead of a table
+  --depth N   look at most N folders below FOLDER (0: only FOLDER itself);
+              the default is no limit
+  -h, --help  show this help
+
+Exit codes: 0 report complete; 1 a folder could not be searched, or git or
+Bash is not usable; 2 wrong arguments or FOLDER is not a folder.
+EOF
 }
 
-main() {
-  case "${1:-}" in
-    -h | --help) usage ;;
-    *) usage; exit 2 ;;
+fail() {
+  printf '%s: %s\n' "$PROGRAM" "$2" >&2
+  exit "$1"
+}
+
+usage_error() {
+  printf '%s: %s\n' "$PROGRAM" "$1" >&2
+  usage >&2
+  exit 2
+}
+
+# Every git call goes through here. GIT_OPTIONAL_LOCKS=0 stops `git status` from
+# rewriting the index. The -c options stop git from running programs that a
+# repository's own configuration names: a monitor, a signature checker, filters.
+git_read() {
+  LC_ALL=C GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 \
+    git -c core.fsmonitor=false -c log.showSignature=false \
+    ${filters_off[@]+"${filters_off[@]}"} -C "$repo_path" "$@" 2>&1
+}
+
+# `git status` passes changed files through the clean filters. Fills filters_off
+# with the options that disable those the repository itself defines; the user's own
+# (global or system) filters stay. Sets repo_error and fails if that is not possible.
+disable_repo_filters() {
+  local output line name code=0
+  filters_off=()
+  output="$(git_read config --show-scope --name-only --get-regexp '^filter\.')" || code=$?
+  # git config exits 1 when nothing matches.
+  if ((code > 1)); then
+    keep_reason "$output"
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      local$'\t'filter.*.* | worktree$'\t'filter.*.*) name="${line#*$'\t'}" ;;
+      *) continue ;;
+    esac
+    name="${name%.*}"
+    # `git -c` ends the name at the first "=", so this one could not be disabled.
+    if [[ "$name" == *=* ]]; then
+      repo_error="not read: its configuration has a filter with = in the name"
+      return 1
+    fi
+    filters_off+=(-c "$name.clean=" -c "$name.process=" -c "$name.required=false")
+  done <<< "$output"
+}
+
+# Sets repo_error to the most useful line of what git printed.
+keep_reason() {
+  local line
+  repo_error="${1%%$'\n'*}"
+  while IFS= read -r line; do
+    if [[ "$line" == fatal:* ]]; then
+      repo_error="$line"
+      break
+    fi
+  done <<< "$1"
+  repo_error="${repo_error:-git failed without a message}"
+}
+
+# Reads one repository into the repo_* variables. An empty value means "not known".
+inspect_repo() {
+  local output line git_dir oid="" upstream=""
+  local -a filters_off=()
+  repo_path="$1"
+  repo_dirty="" repo_ahead="" repo_no_upstream="" repo_stashes="" repo_lock="" repo_error=""
+
+  if ! output="$(git_read rev-parse --show-cdup --absolute-git-dir)"; then
+    keep_reason "$output"
+    return
+  fi
+  # A broken .git makes git look in the parent folders: that would be another repository.
+  if [[ -n "${output%%$'\n'*}" ]]; then
+    repo_error="its .git is not a git repository"
+    return
+  fi
+  git_dir="${output#*$'\n'}"
+  repo_lock=false
+  if [[ -n "$(find "$git_dir/index.lock" -maxdepth 0 -mmin "+$STALE_LOCK_MINUTES" 2> /dev/null)" ]]; then
+    repo_lock=true
+  fi
+
+  disable_repo_filters || return 0
+  # A submodule has its own configuration and its own row, so git must not enter it.
+  if ! output="$(git_read status --porcelain=v2 --branch --ahead-behind --ignore-submodules=dirty)"; then
+    keep_reason "$output"
+    return
+  fi
+  repo_dirty=false
+  repo_no_upstream=true
+  while IFS= read -r line; do
+    case "$line" in
+      "# branch.oid "*) oid="${line#"# branch.oid "}" ;;
+      "# branch.upstream "*) upstream=yes ;;
+      "# branch.ab "*)
+        repo_no_upstream=false
+        line="${line#"# branch.ab +"}"
+        repo_ahead="${line%% *}"
+        ;;
+      "1 "* | "2 "* | "u "* | "? "*) repo_dirty=true ;;
+      "warning: could not "* | "error: "*) repo_error="${repo_error:-$line}" ;;
+    esac
+  done <<< "$output"
+  if [[ "$oid" == "(initial)" && -n "$upstream" ]]; then
+    repo_no_upstream=false
+    repo_ahead=0
+  fi
+
+  if ! output="$(git_read stash list --format=%H)"; then
+    keep_reason "$output"
+    return
+  fi
+  repo_stashes=0
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[0-9a-f]{40,64}$ ]]; then
+      repo_stashes=$((repo_stashes + 1))
+    fi
+  done <<< "$output"
+}
+
+# Sets `text` to $1 with every byte that is not part of valid UTF-8 replaced by
+# U+FFFD. The caller has set LC_ALL=C, so each character is one byte.
+replace_invalid_utf8() {
+  local input="$1" i=0 j byte extra low high
+  text=""
+  while ((i < ${#input})); do
+    printf -v byte '%d' "'${input:i:1}"
+    byte=$((byte & 255)) extra=0 low=128 high=191
+    if ((byte >= 0xC2 && byte <= 0xDF)); then
+      extra=1
+    elif ((byte >= 0xE0 && byte <= 0xEF)); then
+      extra=2
+    elif ((byte >= 0xF0 && byte <= 0xF4)); then
+      extra=3
+    elif ((byte >= 0x80)); then
+      extra=-1
+    fi
+    # The second byte is limited further: no overlong forms, no surrogates, no
+    # code point above U+10FFFF.
+    case "$byte" in
+      224) low=160 ;;
+      237) high=159 ;;
+      240) low=144 ;;
+      244) high=143 ;;
+    esac
+    for ((j = 1; j <= extra; j++)); do
+      printf -v byte '%d' "'${input:i+j:1}"
+      byte=$((byte & 255))
+      if ((byte < low || byte > high)); then extra=-1; fi
+      low=128 high=191
+    done
+    if ((extra < 0)); then
+      text+=$'\xef\xbf\xbd'
+      i=$((i + 1))
+    else
+      text+="${input:i:extra+1}"
+      i=$((i + extra + 1))
+    fi
+  done
+}
+
+# Prints a JSON string. JSON must be UTF-8 but a Linux path can hold any byte.
+json_string() {
+  local LC_ALL=C text="$1" code char escaped
+  if [[ "$text" == *[$'\x80'-$'\xff']* ]]; then
+    replace_invalid_utf8 "$text"
+  fi
+  text="${text//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  if [[ "$text" == *[[:cntrl:]]* ]]; then
+    for ((code = 1; code < 32; code++)); do
+      printf -v char '%b' "\\x$(printf '%02x' "$code")"
+      printf -v escaped '\\u%04x' "$code"
+      text="${text//"$char"/"$escaped"}"
+    done
+  fi
+  printf '"%s"' "$text"
+}
+
+print_json() {
+  local error=null
+  if [[ -n "$repo_error" ]]; then
+    error="$(json_string "$repo_error")"
+  fi
+  printf '  {"path": %s, "dirty": %s, "ahead": %s, "no_upstream": %s, "stash_count": %s, "stale_lock": %s, "error": %s}' \
+    "$(json_string "$repo_path")" "${repo_dirty:-null}" "${repo_ahead:-null}" \
+    "${repo_no_upstream:-null}" "${repo_stashes:-null}" "${repo_lock:-null}" "$error"
+}
+
+print_row() {
+  local dirty="-" push="-" stash="-" lock="-" place="$repo_path"
+  if [[ "$repo_dirty" == true ]]; then dirty="dirty"; fi
+  if [[ "$repo_no_upstream" == true ]]; then
+    push="no-upstream"
+  elif [[ "${repo_ahead:-0}" != 0 ]]; then
+    push="ahead=$repo_ahead"
+  fi
+  if [[ "${repo_stashes:-0}" != 0 ]]; then stash="stash=$repo_stashes"; fi
+  if [[ "$repo_lock" == true ]]; then lock="index.lock"; fi
+  if [[ -n "$repo_error" ]]; then
+    # "?" marks what could not be read, so that it never looks clean.
+    if [[ -z "$repo_dirty" ]]; then dirty="?" push="?"; fi
+    if [[ -z "$repo_stashes" ]]; then stash="?"; fi
+    if [[ -z "$repo_lock" ]]; then lock="?"; fi
+    place+="  [error: $repo_error]"
+  fi
+  # A control character in a path could break the row or drive the terminal.
+  table_row "$dirty" "$push" "$stash" "$lock" "${place//[[:cntrl:]]/?}"
+}
+
+find_repos() {
+  local limit=()
+  if [[ -n "$depth" ]]; then
+    limit=(-maxdepth "$((10#$depth + 1))")
+  fi
+  find -H "$folder" "${limit[@]}" -name .git -print0 -prune | sort -z
+}
+
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404)); then
+  fail 1 "Bash 4.4 or newer is needed; this is $BASH_VERSION"
+fi
+
+json=false
+depth=""
+folders=()
+while (($# > 0)); do
+  case "$1" in
+    --json) json=true ;;
+    --depth)
+      (($# > 1)) || usage_error "--depth needs a number"
+      depth="$2"
+      [[ "$depth" =~ ^[0-9]{1,9}$ ]] || usage_error "--depth needs a whole number from 0, not '$depth'"
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      folders+=("$@")
+      break
+      ;;
+    -*) usage_error "unknown option: $1" ;;
+    *) folders+=("$1") ;;
   esac
-}
+  shift
+done
+((${#folders[@]} == 1)) || usage_error "give exactly one FOLDER"
+folder="${folders[0]}"
+[[ -d "$folder" ]] || fail 2 "not a folder: $folder"
+if [[ "$folder" == -* ]]; then
+  folder="./$folder"
+fi
+command -v git > /dev/null || fail 1 "git is not installed"
 
-main "$@"
+# GIT_DIR and its relatives, as set inside a git hook, would redirect every call.
+while IFS= read -r name; do
+  unset "$name"
+done < <(git rev-parse --local-env-vars)
+
+count=0
+if [[ "$json" == true ]]; then
+  printf '['
+else
+  table_row DIRTY UNPUSHED STASH LOCK PATH
+fi
+while IFS= read -r -d '' found; do
+  found="${found%/.git}"
+  inspect_repo "${found:-/}"
+  if [[ "$json" == true ]]; then
+    if ((count > 0)); then printf ','; fi
+    printf '\n'
+    print_json
+  else
+    print_row
+  fi
+  count=$((count + 1))
+done < <(find_repos)
+search=$!
+if [[ "$json" == true ]]; then
+  if ((count > 0)); then printf '\n'; fi
+  printf ']\n'
+fi
+wait "$search" || fail 1 "part of the folder could not be searched; the report is incomplete"

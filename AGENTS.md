@@ -27,7 +27,7 @@ The gate sequence is: shellcheck (style severity, any finding fails), then bats-
 
 ## Conventions
 
-- Bash 4 or newer; every script starts with `set -euo pipefail`.
+- Bash 4.4 or newer; every script starts with `set -euo pipefail`.
 - Standard tools only (`git`, `find`, `awk`, `sed`, `jq` when a JSON output is required).
 - Paths with spaces and non-ASCII characters are first-class: quote every expansion and never parse `ls`.
 - Write the failing test first; each acceptance item has at least one bats test.
