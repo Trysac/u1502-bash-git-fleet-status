@@ -17,5 +17,5 @@ concurrency:
 
 jobs:
   ci:
-    uses: Trysac/factory-ci/.github/workflows/bash.yml@v1
+    uses: Trysac/factory-ci/.github/workflows/bash.yml@feat/bash-workflow
     secrets: inherit
